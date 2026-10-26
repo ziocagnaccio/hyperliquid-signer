@@ -1,22 +1,26 @@
 """
-AI Trend Bot — Hyperliquid (BTC / ETH) — BOT A ($480 wallet) — NO TRADINGVIEW
+AI Trend Bot — Hyperliquid (BTC / ETH) — BOT A ONLY (Bot B removed) — NO TRADINGVIEW
 The bot downloads Hyperliquid candles and calculates the indicators itself.
 UptimeRobot opens /manage every 5 minutes: that runs the trailing AND checks
 if a new 3h candle has closed (if yes, it runs the strategy).
 Telegram messages are sent directly by this app (🅰️).
 
 Strategy (unchanged): 5 votes (EMA20/50, EMA50/100, MACD, RSI, volume), need 3.
-Size:   $100 collateral; a full 5/5 score gets $150. 10x isolated.
-Exits:  TP +4% | SL -3% | trailing (+1.5% then give back 0.7%).
+Size:   $200 collateral; a full 5/5 score gets $250. 12x isolated.
+Exits:  TP +4% | SL -3% | trailing (BTC +1.2%, ETH +1.5%, then give back 0.7%).
 Guard:  cooldown 2h + re-entry distance.
+Telegram: send /balance to get this wallet's balance + 30-day PnL.
+          After deploying, open /setup-telegram once.
 """
 import os
 import time
 import math
 import threading
+import json
+import hashlib
 from datetime import datetime
 import requests
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 from eth_account import Account
 from hyperliquid.info import Info
 from hyperliquid.exchange import Exchange
@@ -26,7 +30,7 @@ app = Flask(__name__)
 
 # ========================= CONFIG — edit these =========================
 INITIAL_CAPITAL = 480.0
-LEVERAGE        = 10
+LEVERAGE        = 12
 TP_PCT          = 0.04            # take profit +4%
 SL_PCT          = 0.03            # stop loss  -3%
 COINS           = ["BTC", "ETH"]
@@ -34,9 +38,9 @@ VOL_LIMITS      = {"BTC": 1.3, "ETH": 1.6}   # skip if atr_pct above this
 SCORE_TO_TRADE  = 3              # need 3 of 5 votes
 SLIPPAGE        = 0.01
 
-SCORE_COLLATERAL = {3: 100.0, 4: 100.0, 5: 150.0}   # 5/5 -> 150, otherwise 100
+SCORE_COLLATERAL = {3: 200.0, 4: 200.0, 5: 250.0}   # 5/5 -> 250, otherwise 200
 
-TRAIL_ACTIVATE  = 0.015          # arm once price moved +1.5% in your favor
+TRAIL_ACTIVATE  = {"BTC": 0.012, "ETH": 0.015}   # arm once price moved this much in your favor
 TRAIL_GIVEBACK  = 0.007          # close if it gives back 0.7% from the best point
 
 COOLDOWN_HOURS   = 2
@@ -311,7 +315,7 @@ def decide(d):
 
 
 def collateral_for(equity, score):
-    base = SCORE_COLLATERAL.get(score, 100.0)
+    base = SCORE_COLLATERAL.get(score, 200.0)
     return round(min(base, equity * 0.95), 2)
 
 
@@ -422,7 +426,7 @@ def manage():
                 profit = (mark - entry) / entry if szi > 0 else (entry - mark) / entry
                 peak = max(peaks.get(coin, profit), profit)
                 peaks[coin] = peak
-                if peak >= TRAIL_ACTIVATE and (peak - profit) >= TRAIL_GIVEBACK:
+                if peak >= TRAIL_ACTIVATE.get(coin, 0.015) and (peak - profit) >= TRAIL_GIVEBACK:
                     try:
                         close_position(coin)
                         peaks.pop(coin, None)
@@ -491,10 +495,135 @@ def test_telegram():
     return jsonify({"status": "test sent", "wallet": MAIN_ADDR, "equity": round(equity, 2)})
 
 
+# --------------------------- Telegram /balance ---------------------------
+PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+
+
+def _tg_secret(token):
+    return hashlib.sha256(token.encode()).hexdigest()[:32]
+
+
+def _tg_reply(n, chat, text):
+    try:
+        requests.post(f"https://api.telegram.org/bot{TG_TOKENS[n]}/sendMessage",
+                      json={"chat_id": chat, "text": text}, timeout=10)
+    except Exception as e:
+        print(f"[TG reply] {e}")
+
+
+def wallet_snapshot(addr):
+    """Balance + open positions (read-only)."""
+    s = info.user_state(addr)
+    equity = float(s["marginSummary"]["accountValue"])
+    positions = []
+    for p in s.get("assetPositions", []):
+        q = p.get("position", {})
+        szi = float(q.get("szi", 0) or 0)
+        if szi != 0:
+            positions.append({"coin": q.get("coin"), "side": "LONG" if szi > 0 else "SHORT",
+                              "entry": float(q.get("entryPx", 0) or 0),
+                              "upnl": float(q.get("unrealizedPnl", 0) or 0)})
+    if equity <= 0:                      # unified account: money is in the spot balance
+        try:
+            for b in info.spot_user_state(addr).get("balances", []):
+                if b.get("coin") == "USDC":
+                    equity = float(b.get("total", 0) or 0) + sum(x["upnl"] for x in positions)
+        except Exception as e:
+            print(f"[balance] spot: {e}")
+    return equity, positions
+
+
+def pnl_30d(addr):
+    """PnL of the last 30 days, the same number Hyperliquid shows as 30D PNL."""
+    try:
+        data = info.post("/info", {"type": "portfolio", "user": addr})
+        for name, d in data:
+            if name == "month":
+                h = d.get("pnlHistory", [])
+                return (float(h[-1][1]) - float(h[0][1])) if h else 0.0
+    except Exception as e:
+        print(f"[balance] portfolio: {e}")
+    try:
+        start = int(time.time() * 1000) - 30 * 24 * 3600 * 1000
+        fills = info.user_fills_by_time(addr, start)
+        return sum(float(f.get("closedPnl", 0) or 0) - float(f.get("fee", 0) or 0) for f in fills)
+    except Exception as e:
+        print(f"[balance] fills: {e}")
+        return None
+
+
+def balance_text():
+    lines = ["📊 BALANCE — 🅰️ Bot A"]
+    try:
+        eq, positions = wallet_snapshot(MAIN_ADDR)
+        pnl = pnl_30d(MAIN_ADDR)
+        lines.append(f"\nBalance: ${eq:,.2f}")
+        if pnl is None:
+            lines.append("PnL 30 days: not available")
+        else:
+            start = eq - pnl
+            pct = f" ({pnl / start * 100:+.2f}%)" if start > 0 else ""
+            lines.append(f"PnL 30 days: {'+' if pnl >= 0 else '-'}${abs(pnl):,.2f}{pct}")
+        if positions:
+            for p in positions:
+                lines.append(f"Open: {p['coin']} {p['side']} @ {p['entry']} "
+                             f"(now {'+' if p['upnl'] >= 0 else '-'}${abs(p['upnl']):,.2f})")
+        else:
+            lines.append("Open: none")
+    except Exception as e:
+        lines.append(f"\nError reading wallet: {e}")
+    return "\n".join(lines)
+
+
+@app.route("/telegram/<int:n>", methods=["POST"])
+def telegram_update(n):
+    if n >= len(TG_TOKENS):
+        return "ok"
+    if request.headers.get("X-Telegram-Bot-Api-Secret-Token") != _tg_secret(TG_TOKENS[n]):
+        return "ok"
+    msg = (request.get_json(silent=True) or {}).get("message") or {}
+    chat = str(msg.get("chat", {}).get("id", ""))
+    text = (msg.get("text") or "").strip().lower()
+    if chat not in TG_CHATS:              # only answer your own chat IDs
+        return "ok"
+    if text.startswith("/balance"):
+        _tg_reply(n, chat, balance_text())
+    elif text.startswith("/start") or text.startswith("/help"):
+        _tg_reply(n, chat, "Hi! Send /balance to see Bot A's balance and the PnL of the last 30 days.")
+    return "ok"
+
+
+def setup_telegram():
+    """Points every Telegram bot to this app, and adds /balance to the menu."""
+    results = []
+    if not PUBLIC_URL:
+        return ["PUBLIC_URL / RENDER_EXTERNAL_URL not set"]
+    for n, token in enumerate(TG_TOKENS):
+        try:
+            r = requests.get(f"https://api.telegram.org/bot{token}/setWebhook", timeout=10,
+                             params={"url": f"{PUBLIC_URL}/telegram/{n}", "secret_token": _tg_secret(token),
+                                     "allowed_updates": json.dumps(["message"])}).json()
+            requests.post(f"https://api.telegram.org/bot{token}/setMyCommands", timeout=10,
+                          json={"commands": [{"command": "balance",
+                                              "description": "Balance and PnL of the last 30 days"}]})
+            results.append(f"bot {n + 1}: {'OK' if r.get('ok') else r.get('description')}")
+        except Exception as e:
+            results.append(f"bot {n + 1}: {e}")
+    print("[telegram setup]", results)
+    return results
+
+
+@app.route("/setup-telegram", methods=["GET"])
+def setup_telegram_route():
+    return jsonify({"telegram_bots": setup_telegram()})
+
+
 @app.route("/", methods=["GET"])
 def home():
     return jsonify({"ok": True, "service": "trend-bot-A"})
 
+
+threading.Thread(target=setup_telegram, daemon=True).start()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))

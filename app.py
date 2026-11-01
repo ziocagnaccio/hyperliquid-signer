@@ -251,7 +251,29 @@ def get_equity_and_positions():
     return equity, open_coins
 
 
-def update_close_tracking(open_coins):
+def last_close_result(coin):
+    """Result of the most recent close on this coin: (pnl after fees, exit price) or (None, None)."""
+    try:
+        fills = sorted(info.user_fills(MAIN_ADDR), key=lambda f: int(f["time"]))
+    except Exception as e:
+        print(f"[fills] {e}")
+        return None, None
+    fills = [f for f in fills if f.get("coin") == coin]
+    pnl, exit_px, found = 0.0, None, False
+    for f in reversed(fills):                       # walk back over the closing fills
+        if "Close" not in str(f.get("dir", "")):
+            if found:
+                break
+            continue
+        found = True
+        pnl += float(f.get("closedPnl", 0) or 0) - float(f.get("fee", 0) or 0)
+        if exit_px is None:
+            exit_px = float(f.get("px", 0) or 0)
+    return (pnl, exit_px) if found else (None, None)
+
+
+def update_close_tracking(open_coins, already_told=()):
+    """Notices trades that closed (TP / SL on Hyperliquid) and sends a Telegram message."""
     global known_open
     mids = None
     for coin in COINS:
@@ -262,6 +284,17 @@ def update_close_tracking(open_coins):
             except Exception:
                 px = 0.0
             last_close[coin] = {"price": px, "time": datetime.utcnow(), "side": known_open[coin]}
+            if coin not in already_told:            # trailing closes already sent their own message
+                time.sleep(1)
+                pnl, exit_px = last_close_result(coin)
+                if pnl is None:
+                    tg(f"🔔 {coin} {known_open[coin]} CLOSED on Hyperliquid (TP or SL).\nPrice now: {px}")
+                else:
+                    if exit_px:
+                        last_close[coin]["price"] = exit_px
+                    icon, why = ("✅", "Take Profit") if pnl > 0 else ("❌", "Stop Loss")
+                    tg(f"{icon} {coin} {known_open[coin]} CLOSED ({why})\n"
+                       f"Exit {exit_px}\nResult: {'+' if pnl >= 0 else '-'}${abs(pnl):.2f}")
     known_open = {c: ("LONG" if szi > 0 else "SHORT") for c, szi in open_coins.items()}
 
 
@@ -438,7 +471,7 @@ def manage():
             for c in closes:
                 open_now.discard(c)
                 open_coins_now.pop(c, None)
-            update_close_tracking(open_coins_now)
+            update_close_tracking(open_coins_now, already_told=closes)
             for c in list(peaks.keys()):
                 if c not in open_now:
                     peaks.pop(c, None)

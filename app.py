@@ -433,6 +433,64 @@ def handle_signal(sig):
     return {"status": "executed", "coin": coin, "side": side, "score": score,
             "entry_price": price, "collateral_usd": collateral, "tp": tp, "sl": sl}
 
+# --------------------------- check history ---------------------------
+from datetime import timedelta
+CHINA = timedelta(hours=8)
+check_history = []                      # one line per coin per 3h candle (last 3 days)
+
+
+def handle_and_log(sig):
+    """Runs the strategy on a closed 3h candle and writes it in the history."""
+    side, score = decide(sig)
+    try:
+        r = handle_signal(sig)
+    except Exception as e:
+        r = {"status": "error", "reason": str(e)}
+    close_t = datetime.utcfromtimestamp(sig["candle_time"] / 1000) + timedelta(hours=3) + CHINA
+    if r.get("status") == "executed":
+        what = f"OPENED {r.get('side')} (${r.get('collateral_usd')})"
+    else:
+        what = f"{r.get('status')}: {r.get('reason', '')}"
+    check_history.append({
+        "candle_close": close_t.strftime("%d %b %H:%M"),
+        "checked": (datetime.utcnow() + CHINA).strftime("%d %b %H:%M"),
+        "coin": sig["symbol"], "signals": f"{side} {score}/5" if side != "NOTHING" else "NOTHING",
+        "result": what})
+    del check_history[:-48]
+    return r
+
+
+def history_tg_text(max_candles=8):
+    """Short version for Telegram: the last few candles, grouped, newest first."""
+    if not check_history:
+        return ("📜 HISTORY — 🅰️ Bot A\n\nNo candle checked yet since the bot started.\n"
+                "Candles close at 02 05 08 11 14 17 20 23 (China time).")
+    groups = []
+    for h in reversed(check_history):
+        if not groups or groups[-1][0] != h["candle_close"]:
+            groups.append((h["candle_close"], h["checked"], []))
+        groups[-1][2].append(h)
+    lines = ["📜 HISTORY — 🅰️ Bot A (China time)"]
+    for close, checked, items in groups[:max_candles]:
+        lines.append(f"\n🕒 {close} (checked {checked.split(' ')[-1]})")
+        for h in items:
+            icon = "🚀" if h["result"].startswith("OPENED") else ("❗" if h["result"].startswith("error") else "▫️")
+            lines.append(f"{icon} {h['coin']} {h['signals']} → {h['result']}")
+    return "\n".join(lines)[:4000]
+
+
+@app.route("/history", methods=["GET"])
+def history():
+    """Every 3h candle the bot checked (China time), newest first."""
+    lines = ["BOT A - CHECK HISTORY (China time, newest first)", ""]
+    if not check_history:
+        lines.append("No candle checked yet since the bot started. Candles close at "
+                     "02:00 05:00 08:00 11:00 14:00 17:00 20:00 23:00.")
+    for h in reversed(check_history):
+        lines.append(f"{h['candle_close']} candle | checked {h['checked']} | {h['coin']} | "
+                     f"{h['signals']} | {h['result']}")
+    return "\n".join(lines), 200, {"Content-Type": "text/plain; charset=utf-8"}
+
 # --------------------------- routes ---------------------------
 
 @app.route("/manage", methods=["GET"])
@@ -478,7 +536,7 @@ def manage():
         except Exception as e:
             print(f"[manage] trailing error: {e}")
 
-        results = candle_clock(handle_signal)
+        results = candle_clock(handle_and_log)
         last_results.update({c: {"result": r, "checked": datetime.utcnow().isoformat()}
                              for c, r in results.items()})
         return jsonify({"status": "managed", "trailing_closes": closes, "candles": results}), 200
@@ -621,8 +679,11 @@ def telegram_update(n):
         return "ok"
     if text.startswith("/balance"):
         _tg_reply(n, chat, balance_text())
+    elif text.startswith("/history"):
+        _tg_reply(n, chat, history_tg_text())
     elif text.startswith("/start") or text.startswith("/help"):
-        _tg_reply(n, chat, "Hi! Send /balance to see Bot A's balance and the PnL of the last 30 days.")
+        _tg_reply(n, chat, "Hi! Send /balance to see Bot A's balance and the PnL of the last 30 days.\n"
+                           "Send /history to see what the bot decided at the last 3h candles.")
     return "ok"
 
 
@@ -638,7 +699,9 @@ def setup_telegram():
                                      "allowed_updates": json.dumps(["message"])}).json()
             requests.post(f"https://api.telegram.org/bot{token}/setMyCommands", timeout=10,
                           json={"commands": [{"command": "balance",
-                                              "description": "Balance and PnL of the last 30 days"}]})
+                                              "description": "Balance and PnL of the last 30 days"},
+                                             {"command": "history",
+                                              "description": "What the bot decided at the last 3h candles"}]})
             results.append(f"bot {n + 1}: {'OK' if r.get('ok') else r.get('description')}")
         except Exception as e:
             results.append(f"bot {n + 1}: {e}")

@@ -12,7 +12,7 @@ Support / resistance (lowest low / highest high of the last 7 days of 3h candles
   - BOUNCE: at a STRONG support (touched 2+ times) the bot goes LONG if the
     3h candle tested it and closed in its upper half (buyers stepped in).
     Mirror: SHORT at a strong resistance. Stop-loss just beyond the level.
-Size:   $200 collateral; a full 5/5 score gets $250. 12x isolated.
+Size:   $200 collateral; a full 5/5 score gets $250. 10x isolated.
 Exits:  TP +4% | SL -3% | trailing (BTC +1.2%, ETH +1.5%, then give back 0.7%).
 Guard:  cooldown 2h + re-entry distance.
 Telegram: send /balance to get this wallet's balance + 30-day PnL.
@@ -36,7 +36,7 @@ app = Flask(__name__)
 
 # ========================= CONFIG — edit these =========================
 INITIAL_CAPITAL = 480.0
-LEVERAGE        = 12
+LEVERAGE        = 10
 TP_PCT          = 0.04            # take profit +4%
 SL_PCT          = 0.03            # stop loss  -3%
 COINS           = ["BTC", "ETH"]

@@ -5,7 +5,13 @@ UptimeRobot opens /manage every 5 minutes: that runs the trailing AND checks
 if a new 3h candle has closed (if yes, it runs the strategy).
 Telegram messages are sent directly by this app (🅰️).
 
-Strategy (unchanged): 5 votes (EMA20/50, EMA50/100, MACD, RSI, volume), need 3.
+Strategy: 5 votes (EMA20/50, EMA50/100, MACD, RSI, volume), need 3.
+Support / resistance (lowest low / highest high of the last 7 days of 3h candles):
+  - BLOCK a SHORT too close to support, and a LONG too close to resistance.
+  - BLOCK a SHORT when RSI < 38, and a LONG when RSI > 62 (don't chase).
+  - BOUNCE: at a STRONG support (touched 2+ times) the bot goes LONG if the
+    3h candle tested it and closed in its upper half (buyers stepped in).
+    Mirror: SHORT at a strong resistance. Stop-loss just beyond the level.
 Size:   $200 collateral; a full 5/5 score gets $250. 12x isolated.
 Exits:  TP +4% | SL -3% | trailing (BTC +1.2%, ETH +1.5%, then give back 0.7%).
 Guard:  cooldown 2h + re-entry distance.
@@ -42,6 +48,17 @@ SCORE_COLLATERAL = {3: 200.0, 4: 200.0, 5: 250.0}   # 5/5 -> 250, otherwise 200
 
 TRAIL_ACTIVATE  = {"BTC": 0.012, "ETH": 0.015}   # arm once price moved this much in your favor
 TRAIL_GIVEBACK  = 0.007          # close if it gives back 0.7% from the best point
+
+# --- support / resistance ---
+SR_LOOKBACK      = 56            # 56 x 3h candles = 7 days
+SR_ZONE_ATR      = 1.0           # "too close" = within 1 ATR of the level
+SR_TOUCH_ATR     = 0.5           # a low/high within 0.5 ATR of the level = a touch
+SR_MIN_TOUCHES   = 2             # strong level = touched at least 2 times
+SR_TOUCH_GAP     = 4             # touches at least 4 candles (12h) apart
+RSI_NO_SHORT_BELOW = 38
+RSI_NO_LONG_ABOVE  = 62
+BOUNCE_COLLATERAL  = 200.0
+BOUNCE_SL_MIN      = 0.01        # bounce stop-loss: just beyond the level, 1%..3%
 
 COOLDOWN_HOURS   = 2
 REENTRY_MIN_PCT  = 0.01
@@ -199,9 +216,29 @@ def compute_signal(coin):
     adx = 100 * ind_rma(dx, 14)[-1]
 
     vavg = ind_sma(v, 20)[-1]
+
+    # support / resistance from the previous 7 days (the candle that just closed is not included)
+    a = atr[-1]
+    w0, w1 = max(0, n - 1 - SR_LOOKBACK), n - 1
+    support = min(l[w0:w1])
+    resistance = max(h[w0:w1])
+
+    def touches(level, arr, low_side):
+        idx, last = 0, -999
+        for i in range(w0, w1):
+            nb = arr[max(w0, i - 2):min(w1, i + 3)]
+            swing = arr[i] == (min(nb) if low_side else max(nb))
+            near = (arr[i] <= level + SR_TOUCH_ATR * a) if low_side else (arr[i] >= level - SR_TOUCH_ATR * a)
+            if swing and near and i - last >= SR_TOUCH_GAP:
+                idx += 1
+                last = i
+        return idx
+
     return {
         "symbol": coin, "candle_time": k[-1]["t"],
-        "price": c[-1], "high": h[-1], "low": l[-1],
+        "price": c[-1], "open": o[-1], "high": h[-1], "low": l[-1],
+        "support": support, "resistance": resistance,
+        "sup_touches": touches(support, l, True), "res_touches": touches(resistance, h, False),
         "ema20": ema20[-1], "ema50": ema50[-1], "ema100": ema100[-1],
         "rsi": rsi, "macd_hist": hist,
         "macd_up2": cross_up(n - 1) or cross_up(n - 2),
@@ -328,10 +365,50 @@ def round_px(coin, px):
     return round(px, max(0, min(sig, max_dec)))
 
 
+def bounce_setup(d):
+    """LONG at a strong support / SHORT at a strong resistance, if the candle shows a rejection."""
+    a, px, rng = d["atr"], d["price"], d["high"] - d["low"]
+    if rng <= 0:
+        return None
+    sup, res = d["support"], d["resistance"]
+    if (d["sup_touches"] >= SR_MIN_TOUCHES and d["low"] <= sup + SR_TOUCH_ATR * a and px >= sup
+            and (px - d["low"]) >= 0.5 * rng and d["rsi"] < 50):
+        sl_pct = min(max((px - (sup - 0.5 * a)) / px, BOUNCE_SL_MIN), SL_PCT)
+        return ("LONG", "bounce", "bounce", sl_pct,
+                f"bounce LONG at support {sup:,.0f} (touched {d['sup_touches']}x)")
+    if (d["res_touches"] >= SR_MIN_TOUCHES and d["high"] >= res - SR_TOUCH_ATR * a and px <= res
+            and (d["high"] - px) >= 0.5 * rng and d["rsi"] > 50):
+        sl_pct = min(max(((res + 0.5 * a) - px) / px, BOUNCE_SL_MIN), SL_PCT)
+        return ("SHORT", "bounce", "bounce", sl_pct,
+                f"bounce SHORT at resistance {res:,.0f} (touched {d['res_touches']}x)")
+    return None
+
+
 def decide(d):
+    """Returns (side, score, kind, stop-loss %, explanation). side = LONG / SHORT / NOTHING."""
     coin = d["symbol"]
     if d["atr_pct"] > VOL_LIMITS.get(coin, 2.0):
-        return "NOTHING", 0
+        return "NOTHING", 0, None, None, "market too wild (volatility above limit)"
+    b = bounce_setup(d)
+    if b:
+        return b
+    side, score = trend_votes(d)
+    if side == "NOTHING":
+        return "NOTHING", 0, None, None, "not enough signals"
+    a, px = d["atr"], d["price"]
+    label = f"{side} {score}/5"
+    if side == "SHORT" and d["rsi"] < RSI_NO_SHORT_BELOW:
+        return "NOTHING", 0, None, None, f"{label} blocked: RSI {d['rsi']:.0f} too low (bounce risk)"
+    if side == "LONG" and d["rsi"] > RSI_NO_LONG_ABOVE:
+        return "NOTHING", 0, None, None, f"{label} blocked: RSI {d['rsi']:.0f} too high (drop risk)"
+    if side == "SHORT" and d["support"] - 0.5 * a <= px <= d["support"] + SR_ZONE_ATR * a:
+        return "NOTHING", 0, None, None, f"{label} blocked: too close to support {d['support']:,.0f}"
+    if side == "LONG" and d["resistance"] - SR_ZONE_ATR * a <= px <= d["resistance"] + 0.5 * a:
+        return "NOTHING", 0, None, None, f"{label} blocked: too close to resistance {d['resistance']:,.0f}"
+    return side, score, "trend", SL_PCT, label
+
+
+def trend_votes(d):
     bull = sum([
         d["ema20"] > d["ema50"], d["ema50"] > d["ema100"], d["macd_hist"] > 0,
         45 <= d["rsi"] <= 68, d["vol_ratio"] > 1.1,
@@ -348,7 +425,7 @@ def decide(d):
 
 
 def collateral_for(equity, score):
-    base = SCORE_COLLATERAL.get(score, 200.0)
+    base = BOUNCE_COLLATERAL if score == "bounce" else SCORE_COLLATERAL.get(score, 200.0)
     return round(min(base, equity * 0.95), 2)
 
 
@@ -366,6 +443,17 @@ def close_position(coin):
     cancel_coin_orders(coin)
 
 
+def entry_price(coin):
+    try:
+        for p in info.user_state(MAIN_ADDR).get("assetPositions", []):
+            q = p.get("position", {})
+            if q.get("coin") == coin and float(q.get("szi", 0) or 0) != 0:
+                return float(q.get("entryPx", 0) or 0)
+    except Exception as e:
+        print(f"[entry] {e}")
+    return 0.0
+
+
 def wait_for_fill(coin, side):
     want_long = side == "LONG"
     for _ in range(FILL_WAIT_TRIES):
@@ -381,9 +469,9 @@ def wait_for_fill(coin, side):
 
 def handle_signal(sig):
     coin = sig["symbol"]
-    side, score = decide(sig)
+    side, score, kind, sl_pct, why = decide(sig)
     if side == "NOTHING":
-        return {"status": "no_trade", "coin": coin, "reason": "filters not met"}
+        return {"status": "no_trade", "coin": coin, "reason": why}
 
     equity, open_coins = get_equity_and_positions()
     update_close_tracking(open_coins)
@@ -404,10 +492,6 @@ def handle_signal(sig):
         return {"status": "error", "reason": "size rounded to 0"}
 
     is_buy = side == "LONG"
-    if is_buy:
-        tp, sl = round_px(coin, price * (1 + TP_PCT)), round_px(coin, price * (1 - SL_PCT))
-    else:
-        tp, sl = round_px(coin, price * (1 - TP_PCT)), round_px(coin, price * (1 + SL_PCT))
 
     try:
         cancel_coin_orders(coin)
@@ -417,6 +501,11 @@ def handle_signal(sig):
         if filled <= 0:
             tg(f"❗ {coin} {side}: entry not confirmed filled, no TP/SL attached. Check Hyperliquid.")
             return {"status": "error", "coin": coin, "reason": "entry not confirmed filled"}
+        price = entry_price(coin) or price          # TP / SL from the REAL entry price
+        if is_buy:
+            tp, sl = round_px(coin, price * (1 + TP_PCT)), round_px(coin, price * (1 - sl_pct))
+        else:
+            tp, sl = round_px(coin, price * (1 - TP_PCT)), round_px(coin, price * (1 + sl_pct))
         exchange.order(coin, not is_buy, filled, tp,
                        {"trigger": {"triggerPx": tp, "isMarket": False, "tpsl": "tp"}}, reduce_only=True)
         exchange.order(coin, not is_buy, filled, sl,
@@ -427,10 +516,12 @@ def handle_signal(sig):
 
     peaks.pop(coin, None)
     known_open[coin] = side
+    kind_txt = "🔄 BOUNCE trade" if kind == "bounce" else f"📈 Trend trade, score {score}/5"
     tg(f"🚀 {coin} {side} opened @ {price}\n"
-       f"Score {score}/5, collateral ${collateral} ({LEVERAGE}x)\n"
-       f"TP {tp} | SL {sl}")
-    return {"status": "executed", "coin": coin, "side": side, "score": score,
+       f"{kind_txt}\n{why}\n"
+       f"Collateral ${collateral} ({LEVERAGE}x)\n"
+       f"TP {tp} (+{TP_PCT * 100:.1f}%) | SL {sl} (-{sl_pct * 100:.2f}%)")
+    return {"status": "executed", "coin": coin, "side": side, "score": score, "kind": kind,
             "entry_price": price, "collateral_usd": collateral, "tp": tp, "sl": sl}
 
 # --------------------------- check history ---------------------------
@@ -441,14 +532,15 @@ check_history = []                      # one line per coin per 3h candle (last 
 
 def handle_and_log(sig):
     """Runs the strategy on a closed 3h candle and writes it in the history."""
-    side, score = decide(sig)
+    side, score = trend_votes(sig)                  # the raw 5 signals, before filters
     try:
         r = handle_signal(sig)
     except Exception as e:
         r = {"status": "error", "reason": str(e)}
     close_t = datetime.utcfromtimestamp(sig["candle_time"] / 1000) + timedelta(hours=3) + CHINA
     if r.get("status") == "executed":
-        what = f"OPENED {r.get('side')} (${r.get('collateral_usd')})"
+        what = (f"OPENED {r.get('side')} {'BOUNCE ' if r.get('kind') == 'bounce' else ''}"
+                f"(${r.get('collateral_usd')})")
     else:
         what = f"{r.get('status')}: {r.get('reason', '')}"
     check_history.append({
@@ -549,9 +641,9 @@ def signals():
     for coin in COINS:
         try:
             s = compute_signal(coin)
-            side, score = decide(s)
+            side, score, kind, sl_pct, why = decide(s)
             s["candle_time"] = datetime.utcfromtimestamp(s["candle_time"] / 1000).strftime("%Y-%m-%d %H:%M UTC")
-            out[coin] = {"decision": side, "score": score,
+            out[coin] = {"decision": side, "score": score, "type": kind, "why": why,
                          **{k: (round(v, 4) if isinstance(v, float) else v) for k, v in s.items()}}
         except Exception as e:
             out[coin] = {"error": str(e)}

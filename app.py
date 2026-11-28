@@ -12,7 +12,7 @@ Support / resistance (lowest low / highest high of the last 7 days of 3h candles
   - BOUNCE: at a STRONG support (touched 2+ times) the bot goes LONG if the
     3h candle tested it and closed in its upper half (buyers stepped in).
     Mirror: SHORT at a strong resistance. Stop-loss just beyond the level.
-Size:   $200 collateral; a full 5/5 score gets $250. 10x isolated.
+Size:   $150 collateral (3-4 votes); a full 5/5 score gets $200. Bounce $200. 10x isolated.
 Exits:  TP +4% | SL -3% | trailing (BTC +1.2%, ETH +1.5%, then give back 0.7%).
 Guard:  cooldown 2h + re-entry distance.
 Telegram: send /balance to get this wallet's balance + 30-day PnL.
@@ -40,11 +40,11 @@ LEVERAGE        = 10
 TP_PCT          = 0.04            # take profit +4%
 SL_PCT          = 0.03            # stop loss  -3%
 COINS           = ["BTC", "ETH"]
-VOL_LIMITS      = {"BTC": 1.3, "ETH": 1.6}   # skip if atr_pct above this
+VOL_LIMITS      = {"BTC": 1.7, "ETH": 2.0}   # skip if atr_pct above this
 SCORE_TO_TRADE  = 3              # need 3 of 5 votes
 SLIPPAGE        = 0.01
 
-SCORE_COLLATERAL = {3: 200.0, 4: 200.0, 5: 250.0}   # 5/5 -> 250, otherwise 200
+SCORE_COLLATERAL = {3: 150.0, 4: 150.0, 5: 200.0}   # 5/5 -> 200, otherwise 150
 
 TRAIL_ACTIVATE  = {"BTC": 0.012, "ETH": 0.015}   # arm once price moved this much in your favor
 TRAIL_GIVEBACK  = 0.007          # close if it gives back 0.7% from the best point
@@ -425,7 +425,7 @@ def trend_votes(d):
 
 
 def collateral_for(equity, score):
-    base = BOUNCE_COLLATERAL if score == "bounce" else SCORE_COLLATERAL.get(score, 200.0)
+    base = BOUNCE_COLLATERAL if score == "bounce" else SCORE_COLLATERAL.get(score, 150.0)
     return round(min(base, equity * 0.95), 2)
 
 

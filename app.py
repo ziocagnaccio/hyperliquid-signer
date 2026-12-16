@@ -12,7 +12,7 @@ Support / resistance (lowest low / highest high of the last 7 days of 3h candles
   - BOUNCE: at a STRONG support (touched 2+ times) the bot goes LONG if the
     3h candle tested it and closed in its upper half (buyers stepped in).
     Mirror: SHORT at a strong resistance. Stop-loss just beyond the level.
-Size:   $150 collateral (3-4 votes); a full 5/5 score gets $200. Bounce $200. 10x isolated.
+Size:   $250 collateral (3 votes), $300 (4 votes), $400 (5/5). Bounce $200. 10x isolated.
 Exits:  TP +4% | SL -3% | trailing (BTC +1.2%, ETH +1.5%, then give back 0.7%).
 Guard:  cooldown 2h + re-entry distance.
 Telegram: send /balance to get this wallet's balance + 30-day PnL.
@@ -44,7 +44,7 @@ VOL_LIMITS      = {"BTC": 1.7, "ETH": 2.0}   # skip if atr_pct above this
 SCORE_TO_TRADE  = 3              # need 3 of 5 votes
 SLIPPAGE        = 0.01
 
-SCORE_COLLATERAL = {3: 150.0, 4: 150.0, 5: 200.0}   # 5/5 -> 200, otherwise 150
+SCORE_COLLATERAL = {3: 250.0, 4: 300.0, 5: 400.0}   # 3 votes -> 250, 4 votes -> 300, 5/5 -> 400
 
 TRAIL_ACTIVATE  = {"BTC": 0.012, "ETH": 0.015}   # arm once price moved this much in your favor
 TRAIL_GIVEBACK  = 0.007          # close if it gives back 0.7% from the best point

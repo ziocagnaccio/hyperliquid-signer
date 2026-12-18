@@ -5,7 +5,10 @@ UptimeRobot opens /manage every 5 minutes: that runs the trailing AND checks
 if a new 3h candle has closed (if yes, it runs the strategy).
 Telegram messages are sent directly by this app (🅰️).
 
-Strategy: 5 votes (EMA20/50, EMA50/100, MACD, RSI, volume), need 3.
+Strategy: 5 votes (EMA20/50, EMA50/100, MACD, RSI, volume).
+TIERED VOLATILITY — the wilder the market, the stronger the signal required:
+  BTC: atr% <= 1.6 -> need 3/5 | <= 1.8 -> need 4/5 | <= 2.0 -> need 5/5 | above -> skip
+  ETH: atr% <= 1.8 -> need 3/5 | <= 2.1 -> need 4/5 | <= 2.3 -> need 5/5 | above -> skip
 Support / resistance (lowest low / highest high of the last 7 days of 3h candles):
   - BLOCK a SHORT too close to support, and a LONG too close to resistance.
   - BLOCK a SHORT when RSI < 38, and a LONG when RSI > 62 (don't chase).
@@ -40,8 +43,17 @@ LEVERAGE        = 10
 TP_PCT          = 0.04            # take profit +4%
 SL_PCT          = 0.03            # stop loss  -3%
 COINS           = ["BTC", "ETH"]
-VOL_LIMITS      = {"BTC": 1.7, "ETH": 2.0}   # skip if atr_pct above this
-SCORE_TO_TRADE  = 3              # need 3 of 5 votes
+
+# TIERED VOLATILITY -> minimum score needed to open.
+# Read each list top to bottom: the FIRST band the atr_pct fits into wins.
+# Each band is (max_atr_pct, min_score): atr_pct <= max_atr_pct needs that score.
+# Above the last band's max -> market too wild, skip entirely (bounce included).
+VOL_TIERS = {
+    "BTC": [(1.6, 3), (1.8, 4), (2.0, 5)],
+    "ETH": [(1.8, 3), (2.1, 4), (2.3, 5)],
+}
+
+SCORE_TO_TRADE  = 3              # floor: a trend trade needs at least 3 of 5 votes
 SLIPPAGE        = 0.01
 
 SCORE_COLLATERAL = {3: 250.0, 4: 300.0, 5: 400.0}   # 3 votes -> 250, 4 votes -> 300, 5/5 -> 400
@@ -276,6 +288,15 @@ def candle_clock(handler):
 
 # --------------------------- helpers ---------------------------
 
+def min_score_for_vol(coin, atr_pct):
+    """Tiered volatility: the minimum vote-score needed to open at this volatility.
+    Returns an int (3/4/5), or None when the market is too wild (above the top band)."""
+    for max_atr, min_score in VOL_TIERS.get(coin, []):
+        if atr_pct <= max_atr:
+            return min_score
+    return None
+
+
 def get_equity_and_positions():
     s = info.user_state(MAIN_ADDR)
     equity = float(s["marginSummary"]["accountValue"])
@@ -387,14 +408,20 @@ def bounce_setup(d):
 def decide(d):
     """Returns (side, score, kind, stop-loss %, explanation). side = LONG / SHORT / NOTHING."""
     coin = d["symbol"]
-    if d["atr_pct"] > VOL_LIMITS.get(coin, 2.0):
-        return "NOTHING", 0, None, None, "market too wild (volatility above limit)"
+    # Tiered volatility: the wilder the market, the higher the score required.
+    needed = min_score_for_vol(coin, d["atr_pct"])
+    if needed is None:
+        return "NOTHING", 0, None, None, f"market too wild (volatility {d['atr_pct']:.2f} above top limit)"
     b = bounce_setup(d)
     if b:
         return b
     side, score = trend_votes(d)
     if side == "NOTHING":
         return "NOTHING", 0, None, None, "not enough signals"
+    # require a stronger signal when volatility is higher
+    if score < needed:
+        return ("NOTHING", 0, None, None,
+                f"{side} {score}/5 blocked: volatility {d['atr_pct']:.2f} needs at least {needed}/5")
     a, px = d["atr"], d["price"]
     label = f"{side} {score}/5"
     if side == "SHORT" and d["rsi"] < RSI_NO_SHORT_BELOW:
@@ -642,8 +669,10 @@ def signals():
         try:
             s = compute_signal(coin)
             side, score, kind, sl_pct, why = decide(s)
+            needed = min_score_for_vol(coin, s["atr_pct"])
             s["candle_time"] = datetime.utcfromtimestamp(s["candle_time"] / 1000).strftime("%Y-%m-%d %H:%M UTC")
             out[coin] = {"decision": side, "score": score, "type": kind, "why": why,
+                         "min_score_needed_now": needed,
                          **{k: (round(v, 4) if isinstance(v, float) else v) for k, v in s.items()}}
         except Exception as e:
             out[coin] = {"error": str(e)}
@@ -657,7 +686,8 @@ def status():
         return jsonify({
             "status": "running", "bot": "A (current strategy, no TradingView)", "coins": COINS,
             "leverage": f"{LEVERAGE}x isolated", "initial_capital": INITIAL_CAPITAL,
-            "score_collateral": SCORE_COLLATERAL, "account_equity": round(equity, 2),
+            "score_collateral": SCORE_COLLATERAL, "vol_tiers": VOL_TIERS,
+            "account_equity": round(equity, 2),
             "open_positions": open_coins, "last_checks": last_results,
             "last_close": {c: {"price": v["price"], "side": v["side"], "time": v["time"].isoformat()}
                            for c, v in last_close.items()},
